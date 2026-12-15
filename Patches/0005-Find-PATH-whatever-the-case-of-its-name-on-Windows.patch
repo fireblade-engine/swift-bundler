@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Treffs <ctreffs@gmail.com>
+Date: Tue, 8 Dec 2026 11:18:18 +0100
+Subject: [PATCH] Find PATH whatever the case of its name on Windows
+
+---
+ Sources/SwiftBundler/Bundler/GenericWindowsBundler.swift | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/Sources/SwiftBundler/Bundler/GenericWindowsBundler.swift b/Sources/SwiftBundler/Bundler/GenericWindowsBundler.swift
+index 61e98ca..555e25b 100644
+--- a/Sources/SwiftBundler/Bundler/GenericWindowsBundler.swift
++++ b/Sources/SwiftBundler/Bundler/GenericWindowsBundler.swift
+@@ -619,8 +619,9 @@ enum GenericWindowsBundler: Bundler {
+       return nil
+     }
+ 
+-    // Parse the PATH environment variable.
+-    let pathVar = ProcessInfo.processInfo.environment["Path"] ?? ""
++    // Parse the PATH environment variable. Windows names are case-insensitive: a shell started from
++    // Git Bash calls it `PATH`, others `Path`.
++    let pathVar = ProcessInfo.processInfo.environment.first { $0.key.uppercased() == "PATH" }?.value ?? ""
+     let pathDirectories = pathVar.split(separator: ";").map { path in
+       URL(fileURLWithPath: String(path))
+     }

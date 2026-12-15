@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Treffs <ctreffs@gmail.com>
+Date: Tue, 8 Dec 2026 08:41:01 +0100
+Subject: [PATCH] Bundle swiftbuild resource bundles and package DLLs on
+ Windows
+
+The swiftbuild build system names resource bundles .bundle, so the generic Windows bundler copied none of them. Copy both kinds, and only those of the product's targets, as on Apple platforms: the products directory is shared by every product and test target of a package.
+
+Bundle the DLLs that ship inside a package of the package graph, such as the prebuilt library of a binary dependency found through Path: they were skipped as system DLLs.
+
+Copy an executable's pdb file instead of the executable itself.
+---
+ .../Bundler/GenericWindowsBundler.swift       | 55 +++++++++++++++----
+ 1 file changed, 44 insertions(+), 11 deletions(-)
+
+diff --git a/Sources/SwiftBundler/Bundler/GenericWindowsBundler.swift b/Sources/SwiftBundler/Bundler/GenericWindowsBundler.swift
+index 500115f..61e98ca 100644
+--- a/Sources/SwiftBundler/Bundler/GenericWindowsBundler.swift
++++ b/Sources/SwiftBundler/Bundler/GenericWindowsBundler.swift
+@@ -273,9 +273,17 @@ enum GenericWindowsBundler: Bundler {
+       additionalContext: additionalContext
+     )
+ 
++    let productBundleNames = try Error.catch {
++      try ResourceBundler.resourceBundleNames(
++        ofProduct: context.appConfiguration.product,
++        in: context.packageGraph,
++        platform: context.platform
++      )
++    }
+     try copyResources(
+       from: context.productsDirectory,
+-      to: structure.resources
++      to: structure.resources,
++      productBundleNames: productBundleNames
+     )
+ 
+     return structure
+@@ -449,7 +457,8 @@ enum GenericWindowsBundler: Bundler {
+     let dlls = try await enumerateDynamicLibraryDependencies(
+       module: module,
+       productsDirectory: productsDirectory,
+-      systemDLLNameAllowList: dllBundlingAllowList
++      systemDLLNameAllowList: dllBundlingAllowList,
++      packageDirectories: packageDirectories(of: context.packageGraph)
+     )
+ 
+     for dll in dlls {
+@@ -514,14 +523,27 @@ enum GenericWindowsBundler: Bundler {
+     }
+   }
+ 
++  /// The local directories of the packages in a package graph. DLLs that
++  /// ship inside them (such as the prebuilt library of a binary dependency,
++  /// found through `Path`) are dependencies of the app, not system DLLs.
++  private static func packageDirectories(
++    of packageGraph: SwiftPackageManager.PackageGraph
++  ) -> [URL] {
++    ([packageGraph.rootPackage] + Array(packageGraph.dependencyPackages.values))
++      .map { $0.localCheckout.actuallyResolvingSymlinksInPath() }
++  }
++
+   /// Enumerates the non-system DLLs depended on by the given module.
+   /// - Parameter dllNameAllowList: A list of allowed dll names, in lowercase.
+   ///   When not present, system DLLs depended upon by the module are
+   ///   unconditionally discovered.
++  /// - Parameter packageDirectories: Directories whose DLLs are always
++  ///   included, in addition to the products directory.
+   static func enumerateDynamicLibraryDependencies(
+     module: URL,
+     productsDirectory: URL,
+-    systemDLLNameAllowList: [String]?
++    systemDLLNameAllowList: [String]?,
++    packageDirectories: [URL] = []
+   ) async throws(Error) -> [URL] {
+     let output: String
+     do {
+@@ -572,6 +594,7 @@ enum GenericWindowsBundler: Bundler {
+       // apps).
+       return dlls.filter { dll in
+         dll.isContained(in: productsDirectory)
++        || packageDirectories.contains { dll.isContained(in: $0) }
+         || systemDLLNameAllowList.contains(dll.lastPathComponent.lowercased())
+       }
+     } else {
+@@ -616,12 +639,19 @@ enum GenericWindowsBundler: Bundler {
+     return dll
+   }
+ 
+-  /// Copies any resource bundles produced by the build system and changes
+-  /// their extension from `.resources` to `.bundle` for consistency with
+-  /// bundling on Apple platforms.
++  /// Copies the resource bundles of the product's targets produced by the
++  /// build system. The native build system names them `.resources`, which
++  /// become `.bundle` for consistency with bundling on Apple platforms; the
++  /// swiftbuild build system already names them `.bundle`, and they are
++  /// copied unchanged.
++  /// - Parameter productBundleNames: The `.bundle` file names of the
++  ///   product's targets (see ``ResourceBundler/resourceBundleNames(ofProduct:in:platform:)``).
++  ///   The products directory is shared by all products and test targets of
++  ///   a package, so other bundles are skipped.
+   private static func copyResources(
+     from sourceDirectory: URL,
+-    to destinationDirectory: URL
++    to destinationDirectory: URL,
++    productBundleNames: Set<String>
+   ) throws(Error) {
+     let contents = try FileManager.default.contentsOfDirectory(
+       at: sourceDirectory,
+@@ -629,14 +659,16 @@ enum GenericWindowsBundler: Bundler {
+     )
+ 
+     let bundles = contents.filter { file in
+-      file.pathExtension == "resources"
++      ["resources", "bundle"].contains(file.pathExtension)
+         && file.exists(withType: .directory)
+     }
+ 
+     for bundle in bundles {
+-      log.info("Copying resource bundle '\(bundle.lastPathComponent)'")
+-
+       let bundleName = bundle.deletingPathExtension().lastPathComponent
++      guard productBundleNames.contains("\(bundleName).bundle") else {
++        log.debug("Skipping resource bundle '\(bundle.lastPathComponent)' (not used by the product)")
++        continue
++      }
+ 
+       let destinationBundle: URL
+       if bundleName == "swift-windowsappsdk_CWinAppSDK" {
+@@ -647,6 +679,7 @@ enum GenericWindowsBundler: Bundler {
+       } else {
+         destinationBundle = destinationDirectory / "\(bundleName).bundle"
+       }
++      log.info("Copying resource bundle '\(bundle.lastPathComponent)'")
+ 
+       try FileManager.default.copyItem(
+         at: bundle,
+@@ -677,7 +710,7 @@ enum GenericWindowsBundler: Bundler {
+     if pdbFile.exists() {
+       let pdbDestination = destination.replacingPathExtension(with: "pdb")
+       try FileManager.default.copyItem(
+-        at: source,
++        at: pdbFile,
+         to: pdbDestination,
+         errorMessage: ErrorMessage.failedToCopyPDB
+       )

@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Treffs <ctreffs@gmail.com>
+Date: Sun, 18 Oct 2026 18:48:57 +0200
+Subject: [PATCH] Copy only the resource bundles of the product's targets
+
+The products directory is shared by all products and test targets of a
+package, so copying every bundle in it shipped unrelated bundles (such as
+those of test targets) in the app. Use the package graph to copy only the
+bundles of targets the product depends on.
+---
+ .../SwiftBundler/Bundler/DarwinBundler.swift  |  5 +++
+ .../Bundler/ResourceBundler.swift             | 42 +++++++++++++++++++
+ .../Bundler/ResourceBundlerError.swift        |  3 ++
+ 3 files changed, 50 insertions(+)
+
+diff --git a/Sources/SwiftBundler/Bundler/DarwinBundler.swift b/Sources/SwiftBundler/Bundler/DarwinBundler.swift
+index c1372db..5ded888 100644
+--- a/Sources/SwiftBundler/Bundler/DarwinBundler.swift
++++ b/Sources/SwiftBundler/Bundler/DarwinBundler.swift
+@@ -183,6 +183,11 @@ enum DarwinBundler: Bundler {
+         platformVersion: additionalContext.platformVersion,
+         packageName: context.packageName,
+         productName: context.appConfiguration.product,
++        productBundleNames: try ResourceBundler.resourceBundleNames(
++          ofProduct: context.appConfiguration.product,
++          in: context.packageGraph,
++          platform: context.platform
++        ),
+         iconURL: appIconURL
+       )
+     } catch {
+diff --git a/Sources/SwiftBundler/Bundler/ResourceBundler.swift b/Sources/SwiftBundler/Bundler/ResourceBundler.swift
+index 0cea6ef..5937884 100644
+--- a/Sources/SwiftBundler/Bundler/ResourceBundler.swift
++++ b/Sources/SwiftBundler/Bundler/ResourceBundler.swift
+@@ -52,6 +52,10 @@ enum ResourceBundler {
+   ///   - platformVersion: The minimum platform version that the app should run on.
+   ///   - packageName: The name of the package this app is in.
+   ///   - productName: The name of the app's product.
++  ///   - productBundleNames: The file names of the resource bundles that
++  ///     belong to the product's targets (see ``resourceBundleNames(ofProduct:in:platform:)``).
++  ///     Other bundles in the source directory, such as those of test targets,
++  ///     are not copied.
+   ///   - iconURL: An optional icon URL to include in the main bundle's Assets.car.
+   static func copyResources(
+     from sourceDirectory: URL,
+@@ -61,9 +65,11 @@ enum ResourceBundler {
+     platformVersion: String,
+     packageName: String,
+     productName: String,
++    productBundleNames: Set<String>,
+     iconURL: URL?
+   ) async throws(Error) {
+     let mainBundleName = "\(packageName)_\(productName)"
++    let bundleNames = productBundleNames.union(["\(mainBundleName).bundle"])
+ 
+     // When using Layered icons, create the main bundle if it doesn't exist
+     if iconURL?.pathExtension.lowercased() == "icon" {
+@@ -86,6 +92,13 @@ enum ResourceBundler {
+         continue
+       }
+ 
++      // The products directory is shared by every product and test target
++      // built in the package, so only copy the bundles this product uses.
++      guard bundleNames.contains(file.lastPathComponent) else {
++        log.debug("Skipping resource bundle '\(file.lastPathComponent)' (not used by the product)")
++        continue
++      }
++
+       if !fixBundles || isStructuredBundle(file, for: platform) {
+         try copyResourceBundle(
+           file,
+@@ -105,6 +118,35 @@ enum ResourceBundler {
+     }
+   }
+ 
++  /// Gets the file names of the resource bundles that SwiftPM builds for a
++  /// product: `<PackageName>_<TargetName>.bundle` for every target that the
++  /// product depends on (directly or transitively) on the given platform.
++  /// - Parameters:
++  ///   - product: The product, located in the package graph's root package.
++  ///   - packageGraph: The package graph containing the product.
++  ///   - platform: The platform that the app should run on.
++  /// - Returns: The bundle file names.
++  static func resourceBundleNames(
++    ofProduct product: String,
++    in packageGraph: SwiftPackageManager.PackageGraph,
++    platform: Platform
++  ) throws(Error) -> Set<String> {
++    try Error.catch(withMessage: .failedToDetermineProductResourceBundles(product: product)) {
++      let targets = try packageGraph.transitiveActiveTargets(
++        inProduct: product,
++        inPackage: packageGraph.rootPackage.reference,
++        targetPlatform: platform
++      )
++
++      var names: Set<String> = []
++      for target in targets {
++        let package = try packageGraph.package(referredToBy: target.package)
++        names.insert("\(package.name)_\(target.name).bundle")
++      }
++      return names
++    }
++  }
++
+   /// Copies the specified resource bundle into a destination directory.
+   /// - Parameters:
+   ///   - bundle: The bundle to copy.
+diff --git a/Sources/SwiftBundler/Bundler/ResourceBundlerError.swift b/Sources/SwiftBundler/Bundler/ResourceBundlerError.swift
+index d803d7e..9595712 100644
+--- a/Sources/SwiftBundler/Bundler/ResourceBundlerError.swift
++++ b/Sources/SwiftBundler/Bundler/ResourceBundlerError.swift
+@@ -17,6 +17,7 @@ extension ResourceBundler {
+     case failedToDeleteAssetCatalog(URL)
+     case failedToCompileStringsCatalogs
+     case failedToCompileStoryboards
++    case failedToDetermineProductResourceBundles(product: String)
+ 
+     var userFriendlyMessage: String {
+       switch self {
+@@ -51,6 +52,8 @@ extension ResourceBundler {
+           return "Failed to compile strings catalogs"
+         case .failedToCompileStoryboards:
+           return "Failed to compile storyboards"
++        case .failedToDetermineProductResourceBundles(let product):
++          return "Failed to determine the resource bundles of product '\(product)'"
+       }
+     }
+   }
