@@ -14,7 +14,8 @@ foreach ($patch in Get-ChildItem Patches/*.patch | Sort-Object Name) {
   if ($LASTEXITCODE -ne 0) { throw "patch $($patch.Name) failed" }
 }
 Push-Location $src
-swift build -c release --product $name
+# The runner's newest MSVC STL demands a newer clang than the Swift toolchain ships (STL1000), so allow the mismatch.
+swift build -c release --product $name -Xcc -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
 if ($LASTEXITCODE -ne 0) { throw 'swift build failed' }
 $bin = (swift build -c release --show-bin-path | Select-Object -Last 1).Trim()
 Pop-Location
